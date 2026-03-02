@@ -10,9 +10,20 @@ export declare class AsyncEntry {
   /**
    * Create an entry for the given target, service, and username.
    *
-   * The default credential builder is used.
+   * On macOS, target selects the keychain domain (User, System, Common, Dynamic).
+   * On other platforms, target is passed as a store-specific modifier.
    */
   static withTarget(target: string, service: string, username: string): AsyncEntry
+  /**
+   * Create an entry for the given service and username with a macOS keychain access group.
+   *
+   * On macOS, this uses the Protected Data keychain (data protection keychain) with
+   * the specified access group, enabling credential sharing between apps signed
+   * with the same Team ID and matching keychain-access-groups entitlement.
+   *
+   * On other platforms, the access group is ignored and the default store is used.
+   */
+  static withAccessGroup(service: string, username: string, accessGroup: string): AsyncEntry
   /**
    * Set the password for this entry.
    *
@@ -87,9 +98,20 @@ export declare class Entry {
   /**
    * Create an entry for the given target, service, and username.
    *
-   * The default credential builder is used.
+   * On macOS, target selects the keychain domain (User, System, Common, Dynamic).
+   * On other platforms, target is passed as a store-specific modifier.
    */
   static withTarget(target: string, service: string, username: string): Entry
+  /**
+   * Create an entry for the given service and username with a macOS keychain access group.
+   *
+   * On macOS, this uses the Protected Data keychain (data protection keychain) with
+   * the specified access group, enabling credential sharing between apps signed
+   * with the same Team ID and matching keychain-access-groups entitlement.
+   *
+   * On other platforms, the access group is ignored and the default store is used.
+   */
+  static withAccessGroup(service: string, username: string, accessGroup: string): Entry
   /**
    * Set the password for this entry.
    *

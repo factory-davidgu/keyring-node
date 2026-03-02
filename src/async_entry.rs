@@ -3,9 +3,11 @@ use std::sync::Arc;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+use crate::store;
+
 #[napi]
 pub struct AsyncEntry {
-  inner: Arc<keyring::Entry>,
+  inner: Arc<keyring_core::Entry>,
 }
 
 #[napi]
@@ -15,32 +17,70 @@ impl AsyncEntry {
   ///
   /// The default credential builder is used.
   pub fn new(service: String, username: String) -> Result<Self> {
+    store::ensure_default_store();
+
     Ok(Self {
-      inner: Arc::new(keyring::Entry::new(&service, &username).map_err(anyhow::Error::from)?),
+      inner: Arc::new(
+        keyring_core::Entry::new(&service, &username)
+          .map_err(|e| anyhow::anyhow!("{e}"))?,
+      ),
     })
   }
 
   #[napi(factory)]
   /// Create an entry for the given target, service, and username.
   ///
-  /// The default credential builder is used.
+  /// On macOS, target selects the keychain domain (User, System, Common, Dynamic).
+  /// On other platforms, target is passed as a store-specific modifier.
   pub fn with_target(target: String, service: String, username: String) -> Result<Self> {
+    store::ensure_default_store();
+
+    #[cfg(target_os = "macos")]
+    {
+      let mut modifiers = std::collections::HashMap::new();
+      modifiers.insert("keychain", target.as_str());
+      Ok(Self {
+        inner: Arc::new(
+          keyring_core::Entry::new_with_modifiers(&service, &username, &modifiers)
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ),
+      })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+      let mut modifiers = std::collections::HashMap::new();
+      modifiers.insert("target", target.as_str());
+      Ok(Self {
+        inner: Arc::new(
+          keyring_core::Entry::new_with_modifiers(&service, &username, &modifiers)
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ),
+      })
+    }
+  }
+
+  #[napi(factory)]
+  /// Create an entry for the given service and username with a macOS keychain access group.
+  ///
+  /// On macOS, this uses the Protected Data keychain with the specified access group,
+  /// enabling credential sharing between apps signed with the same Team ID.
+  ///
+  /// On other platforms, the access group is ignored and the default store is used.
+  pub fn with_access_group(
+    service: String,
+    username: String,
+    access_group: String,
+  ) -> Result<Self> {
     Ok(Self {
       inner: Arc::new(
-        keyring::Entry::new_with_target(&target, &service, &username)
-          .map_err(anyhow::Error::from)?,
+        store::build_entry_with_access_group(&service, &username, &access_group)?,
       ),
     })
   }
 
   #[napi(ts_return_type = "Promise<void>")]
   /// Set the password for this entry.
-  ///
-  /// Can return an [Ambiguous](Error::Ambiguous) error
-  /// if there is more than one platform credential
-  /// that matches this entry.  This can only happen
-  /// on some platforms, and then only if a third-party
-  /// application wrote the ambiguous credential.
   pub fn set_password(
     &self,
     password: String,
@@ -57,12 +97,6 @@ impl AsyncEntry {
 
   #[napi(ts_return_type = "Promise<void>")]
   /// Set the secret for this entry.
-  ///
-  /// Can return an [Ambiguous](Error::Ambiguous) error
-  /// if there is more than one platform credential
-  /// that matches this entry.  This can only happen
-  /// on some platforms, and then only if a third-party
-  /// application wrote the ambiguous credential.
   pub fn set_secret(&self, secret: &[u8], signal: Option<AbortSignal>) -> AsyncTask<EntryTask> {
     AsyncTask::with_optional_signal(
       EntryTask {
@@ -75,14 +109,6 @@ impl AsyncEntry {
 
   #[napi(ts_return_type = "Promise<string | undefined>")]
   /// Retrieve the password saved for this entry.
-  ///
-  /// Returns a [NoEntry](Error::NoEntry) error if there isn't one.
-  ///
-  /// Can return an [Ambiguous](Error::Ambiguous) error
-  /// if there is more than one platform credential
-  /// that matches this entry.  This can only happen
-  /// on some platforms, and then only if a third-party
-  /// application wrote the ambiguous credential.
   pub fn get_password(&self, signal: Option<AbortSignal>) -> AsyncTask<PasswordTask> {
     AsyncTask::with_optional_signal(
       PasswordTask {
@@ -94,14 +120,6 @@ impl AsyncEntry {
 
   #[napi(ts_return_type = "Promise<Uint8Array | undefined>")]
   /// Retrieve the secret saved for this entry.
-  ///
-  /// Returns a [NoEntry](Error::NoEntry) error if there isn't one.
-  ///
-  /// Can return an [Ambiguous](Error::Ambiguous) error
-  /// if there is more than one platform credential
-  /// that matches this entry.  This can only happen
-  /// on some platforms, and then only if a third-party
-  /// application wrote the ambiguous credential.
   pub fn get_secret(&self, signal: Option<AbortSignal>) -> AsyncTask<SecretTask> {
     AsyncTask::with_optional_signal(
       SecretTask {
@@ -113,18 +131,6 @@ impl AsyncEntry {
 
   #[napi(ts_return_type = "Promise<boolean>")]
   /// Delete the underlying credential for this entry.
-  ///
-  /// Returns a [NoEntry](Error::NoEntry) error if there isn't one.
-  ///
-  /// Can return an [Ambiguous](Error::Ambiguous) error
-  /// if there is more than one platform credential
-  /// that matches this entry.  This can only happen
-  /// on some platforms, and then only if a third-party
-  /// application wrote the ambiguous credential.
-  ///
-  /// Note: This does _not_ affect the lifetime of the [Entry]
-  /// structure, which is controlled by Rust.  It only
-  /// affects the underlying credential store.
   pub fn delete_credential(&self, signal: Option<AbortSignal>) -> AsyncTask<EntryTask> {
     AsyncTask::with_optional_signal(
       EntryTask {
@@ -150,13 +156,12 @@ enum TaskKind {
 }
 
 pub struct EntryTask {
-  inner: Arc<keyring::Entry>,
+  inner: Arc<keyring_core::Entry>,
   kind: TaskKind,
 }
 
-// Password task
 pub struct PasswordTask {
-  inner: Arc<keyring::Entry>,
+  inner: Arc<keyring_core::Entry>,
 }
 
 #[napi]
@@ -173,9 +178,8 @@ impl Task for PasswordTask {
   }
 }
 
-// Secret task
 pub struct SecretTask {
-  inner: Arc<keyring::Entry>,
+  inner: Arc<keyring_core::Entry>,
 }
 
 #[napi]
@@ -192,7 +196,6 @@ impl Task for SecretTask {
   }
 }
 
-// Generic task for operations that don't return values or return booleans
 #[napi]
 impl Task for EntryTask {
   type Output = Option<bool>;
@@ -205,11 +208,11 @@ impl Task for EntryTask {
         self
           .inner
           .set_password(password)
-          .map_err(anyhow::Error::from)?;
+          .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(None)
       }
       TaskKind::SetSecret(ref secret) => {
-        self.inner.set_secret(secret).map_err(anyhow::Error::from)?;
+        self.inner.set_secret(secret).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(None)
       }
     }

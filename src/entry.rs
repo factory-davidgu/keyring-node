@@ -1,26 +1,11 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-#[cfg(target_os = "linux")]
-use crate::linux_credential_builder::LinuxCredentialBuilder;
+use crate::store;
 
 #[napi]
 pub struct Entry {
-  inner: keyring::Entry,
-}
-
-#[cfg(target_os = "linux")]
-fn create_linux_credential_builder() -> anyhow::Result<()> {
-  let backend_result = LinuxCredentialBuilder::new();
-  match backend_result {
-    Ok(backend) => {
-      keyring::set_default_credential_builder(Box::new(backend));
-      Ok(())
-    }
-    Err(e) => Err(anyhow::Error::msg(format!(
-      "Failed to create LinuxCredentialBuilder: {e}",
-    ))),
-  }
+  inner: keyring_core::Entry,
 }
 
 #[napi]
@@ -30,25 +15,58 @@ impl Entry {
   ///
   /// The default credential builder is used.
   pub fn new(service: String, username: String) -> Result<Self> {
-    #[cfg(target_os = "linux")]
-    create_linux_credential_builder()?;
+    store::ensure_default_store();
 
     Ok(Self {
-      inner: keyring::Entry::new(&service, &username).map_err(anyhow::Error::from)?,
+      inner: keyring_core::Entry::new(&service, &username)
+        .map_err(|e| anyhow::anyhow!("{e}"))?,
     })
   }
 
   #[napi(factory)]
   /// Create an entry for the given target, service, and username.
   ///
-  /// The default credential builder is used.
+  /// On macOS, target selects the keychain domain (User, System, Common, Dynamic).
+  /// On other platforms, target is passed as a store-specific modifier.
   pub fn with_target(target: String, service: String, username: String) -> Result<Self> {
-    #[cfg(target_os = "linux")]
-    create_linux_credential_builder()?;
+    store::ensure_default_store();
 
+    #[cfg(target_os = "macos")]
+    {
+      let mut modifiers = std::collections::HashMap::new();
+      modifiers.insert("keychain", target.as_str());
+      Ok(Self {
+        inner: keyring_core::Entry::new_with_modifiers(&service, &username, &modifiers)
+          .map_err(|e| anyhow::anyhow!("{e}"))?,
+      })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+      let mut modifiers = std::collections::HashMap::new();
+      modifiers.insert("target", target.as_str());
+      Ok(Self {
+        inner: keyring_core::Entry::new_with_modifiers(&service, &username, &modifiers)
+          .map_err(|e| anyhow::anyhow!("{e}"))?,
+      })
+    }
+  }
+
+  #[napi(factory)]
+  /// Create an entry for the given service and username with a macOS keychain access group.
+  ///
+  /// On macOS, this uses the Protected Data keychain (data protection keychain) with
+  /// the specified access group, enabling credential sharing between apps signed
+  /// with the same Team ID and matching keychain-access-groups entitlement.
+  ///
+  /// On other platforms, the access group is ignored and the default store is used.
+  pub fn with_access_group(
+    service: String,
+    username: String,
+    access_group: String,
+  ) -> Result<Self> {
     Ok(Self {
-      inner: keyring::Entry::new_with_target(&target, &service, &username)
-        .map_err(anyhow::Error::from)?,
+      inner: store::build_entry_with_access_group(&service, &username, &access_group)?,
     })
   }
 
@@ -64,7 +82,7 @@ impl Entry {
     self
       .inner
       .set_password(&password)
-      .map_err(anyhow::Error::from)?;
+      .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
   }
 
@@ -77,7 +95,7 @@ impl Entry {
   /// on some platforms, and then only if a third-party
   /// application wrote the ambiguous credential.
   pub fn set_secret(&self, secret: &[u8]) -> Result<()> {
-    self.inner.set_secret(secret).map_err(anyhow::Error::from)?;
+    self.inner.set_secret(secret).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
   }
 
@@ -124,11 +142,7 @@ impl Entry {
   /// structure, which is controlled by Rust.  It only
   /// affects the underlying credential store.
   pub fn delete_credential(&self) -> bool {
-    self
-      .inner
-      .delete_credential()
-      .map_err(anyhow::Error::from)
-      .is_ok()
+    self.inner.delete_credential().is_ok()
   }
 
   #[napi]
@@ -240,15 +254,12 @@ fn find_credentials_(
 
   let mut ret = ptr::null();
   if let Err(err) = cvt(unsafe { SecItemCopyMatching(params.as_concrete_TypeRef(), &mut ret) }) {
-    // not found is acceptable
     if err.code() == errSecItemNotFound {
       return Ok(vec![]);
     }
     return Err(anyhow::Error::from(err));
   };
   if ret.is_null() {
-    //  SecItemCopyMatching returns NULL if no load_* was specified,
-    //  causing a segfault.
     return Ok(vec![]);
   }
   let type_id = unsafe { CFGetTypeID(ret) };
@@ -264,8 +275,6 @@ fn find_credentials_(
     );
   } else {
     items.push(unsafe { get_item(ret) });
-    // This is a bit janky, but get_item uses wrap_under_get_rule
-    // which bumps the refcount but we want create semantics
     unsafe { CFRelease(ret) };
   }
   let found = items
@@ -351,7 +360,6 @@ unsafe fn get_item(
   } else if type_id == SecIdentity::type_id() {
     Reference::Identity(unsafe { SecIdentity::wrap_under_get_rule(item as *mut _) })
   } else {
-    // panic!("Got bad type from SecItemCopyMatching: {}", type_id);
     return SearchResult::Other;
   };
 
@@ -390,28 +398,21 @@ fn find_credentials_(
   }
 
   fn extract_password(credential: &CREDENTIALW) -> std::result::Result<String, anyhow::Error> {
-    // get password blob
     let blob_pointer: *const u8 = credential.CredentialBlob;
     let blob_len: usize = credential.CredentialBlobSize as usize;
     let blob = unsafe { std::slice::from_raw_parts(blob_pointer, blob_len) };
-    // 3rd parties may write credential data with an odd number of bytes,
-    // so we make sure that we don't try to decode those as utf16
     if blob.len() % 2 != 0 {
       return Err(anyhow::anyhow!("Not a valid utf16 blob"));
     }
-    // Now we know this _can_ be a UTF-16 string, so convert it to
-    // as UTF-16 vector and then try to decode it.
     let mut blob_u16 = vec![0; blob.len() / 2];
     byteorder::LittleEndian::read_u16_into(blob, &mut blob_u16);
     String::from_utf16(&blob_u16).map_err(anyhow::Error::from)
   }
 
   unsafe fn from_wstr(ws: *const u16) -> String {
-    // null pointer case, return empty string
     if ws.is_null() {
       return String::new();
     }
-    // this code from https://stackoverflow.com/a/48587463/558006
     let len = (0..).take_while(|&i| unsafe { *ws.offset(i) } != 0).count();
     let slice = unsafe { std::slice::from_raw_parts(ws, len) };
     String::from_utf16_lossy(slice)
@@ -422,7 +423,6 @@ fn find_credentials_(
     let mut p_credentials: *mut *mut CREDENTIALW = std::ptr::null_mut();
 
     let filter = target.unwrap_or_else(|| format!("*.{service}"));
-    // Enumerate credentials.
     if let Err(err) = CredEnumerateW(
       PCWSTR::from_raw(to_wstr(&filter).as_ptr()),
       Some(CRED_ENUMERATE_FLAGS::default()),
@@ -461,24 +461,18 @@ fn find_credentials_(
   service: &str,
   _target: Option<String>,
 ) -> std::result::Result<Vec<(String, String)>, anyhow::Error> {
-  use std::collections::HashMap;
+  store::ensure_default_store();
 
-  use anyhow::Ok;
-  use secret_service::{EncryptionType, SearchItemsResult, blocking::SecretService};
+  let spec = std::collections::HashMap::from([("service", service)]);
+  let entries = keyring_core::Entry::search(&spec)
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
   let mut result = Vec::new();
-  let secret_service = SecretService::connect(EncryptionType::Dh).map_err(anyhow::Error::from)?;
-  let mut attrs = HashMap::with_capacity(1);
-  attrs.insert("service", service);
-  let SearchItemsResult { locked, unlocked } = secret_service
-    .search_items(attrs)
-    .map_err(anyhow::Error::from)?;
-  for item in locked.iter().chain(unlocked.iter()) {
-    let password = item.get_secret().map_err(anyhow::Error::from)?;
-    let password = unsafe { String::from_utf8_unchecked(password) };
-    let attrs = item.get_attributes().map_err(anyhow::Error::from)?;
-    if let Some(user) = attrs.get("username") {
-      result.push((user.clone(), password.to_string()));
+  for entry in entries {
+    if let Some((_, account)) = entry.get_specifiers() {
+      if let Ok(password) = entry.get_password() {
+        result.push((account, password));
+      }
     }
   }
   Ok(result)
