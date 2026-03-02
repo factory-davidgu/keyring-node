@@ -1,0 +1,33 @@
+src/store.rs
+  75a6a829f59a6b63 1-82
+src/entry.rs
+  75a6a829f59a6b63 4,8,18,21-22,29-30,32-42,44-53,55-67,69,85,98,464,466-468,471-475
+src/async_entry.rs
+  75a6a829f59a6b63 6-7,10,20-21,24-25,33-34,36-74,77,159,164,182,211,215
+index.d.ts
+  75a6a829f59a6b63 13-14,17-26,101-102,105-114
+Cargo.toml
+  75a6a829f59a6b63 5,14,19,25,28-29,32
+src/lib.rs
+  75a6a829f59a6b63 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.1.7",
+  "base_commit_sha": "245445becb133a647e04feb90dfbf8b924e17f17",
+  "prompts": {
+    "75a6a829f59a6b63": {
+      "agent_id": {
+        "tool": "droid",
+        "id": "d416f1d1-c549-462a-9571-446a381847b0",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "factory-davidgu <davidgu@factory.ai>",
+      "messages": [],
+      "total_additions": 240,
+      "total_deletions": 143,
+      "accepted_lines": 222,
+      "overriden_lines": 0
+    }
+  }
+}
